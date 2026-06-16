@@ -1,0 +1,195 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <UniversalTelegramBot.h>
+#include <LiquidCrystal_I2C.h>
+#include <ESP32Servo.h>
+#include <time.h>
+
+// ================= WIFI =================
+const char* ssid = "";
+const char* password = "";
+
+// ================= TELEGRAM =================
+#define BOT_TOKEN "YOUR_BOT_TOKEN"
+#define CHAT_ID "YOUR_CHAT_ID"
+
+WiFiClientSecure client;
+UniversalTelegramBot bot(BOT_TOKEN, client);
+
+// ================= LCD =================
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// ================= SERVO =================
+Servo doorServo;
+#define SERVO_PIN 18
+
+// ================= RFID =================
+#define RFID_RX 16
+
+// ================= TIME =================
+const char* ntpServer = "pool.ntp.org";
+const long gmtOffset_sec = 19800;
+const int daylightOffset_sec = 0;
+
+// ================= USER DATABASE =================
+struct User {
+  String id;
+  String name;
+  String dept;
+  String year;
+  bool inside;
+};
+
+User users[] = {
+  {"09005CAD7189","Dharnish","ECE","3rd", false},
+  {"09002910B989","Manoj","ECE","3rd", false},
+  {"38004ACDE758","Mani","ECE","3rd", false},
+  {"36003F1DB0A4","Suriya","ECE","3rd", false},
+  {"0007654321","Vignesh","IT","2nd", false},
+  {"09005D7F2308","Kesika","ECE","3rd", false}
+};
+
+int totalUsers = sizeof(users) / sizeof(users[0]);
+
+// ================= VARIABLES =================
+String tagID = "";
+
+// ================= FIND USER =================
+User* findUser(String id) {
+  for (int i = 0; i < totalUsers; i++) {
+    if (users[i].id == id) {
+      return &users[i];
+    }
+  }
+  return NULL;
+}
+
+// ================= GET TIME =================
+String getTimeNow() {
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo)) return "Time Error";
+
+  char buffer[30];
+  strftime(buffer, sizeof(buffer), "%H:%M:%S", &timeinfo);
+  return String(buffer);
+}
+
+// ================= DOOR CONTROL =================
+void openDoor() {
+  doorServo.write(90);
+  delay(3000);
+  doorServo.write(0);
+}
+
+// ================= TELEGRAM =================
+void sendTelegram(String msg) {
+  bot.sendMessage(CHAT_ID, msg, "");
+}
+
+// ================= SETUP =================
+void setup() {
+  Serial.begin(115200);
+  Serial2.begin(9600, SERIAL_8N1, RFID_RX, -1);
+
+  lcd.init();
+  lcd.backlight();
+
+  doorServo.attach(SERVO_PIN);
+  doorServo.write(0);
+
+  lcd.setCursor(0,0);
+  lcd.print("Connecting WiFi");
+
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  client.setInsecure();
+
+  lcd.clear();
+  lcd.print("WiFi Connected");
+  delay(1500);
+
+  // Time setup
+  configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+
+  lcd.clear();
+  lcd.print("Scan Card...");
+}
+
+// ================= LOOP =================
+void loop() {
+
+  while (Serial2.available()) {
+    char c = Serial2.read();
+
+    // collect RFID characters
+    tagID += c;
+    tagID.trim();
+
+    // EM-18 sends 12 chars
+    if (tagID.length() == 12) {
+
+      Serial.println("Card ID: " + tagID);
+
+      User* user = findUser(tagID);
+      lcd.clear();
+
+      if (user != NULL) {
+
+        String timeNow = getTimeNow();
+
+        if (!user->inside) {
+          // ===== ENTRY =====
+          user->inside = true;
+
+          lcd.print("ENTRY");
+          lcd.setCursor(0,1);
+          lcd.print(user->name);
+
+          openDoor();
+
+          String msg = " ENTRY\n";
+          msg += "Name: " + user->name + "\n";
+          msg += "Dept: " + user->dept + "\n";
+          msg += "Time: " + timeNow;
+
+          sendTelegram(msg);
+
+        } else {
+          // ===== EXIT =====
+          user->inside = false;
+
+          lcd.print("EXIT");
+          lcd.setCursor(0,1);
+          lcd.print(user->name);
+
+          openDoor();
+
+          String msg = " EXIT\n";
+          msg += "Name: " + user->name + "\n";
+          msg += "Dept: " + user->dept + "\n";
+          msg += "Time: " + timeNow;
+
+          sendTelegram(msg);
+        }
+
+      } else {
+        // ===== UNKNOWN CARD =====
+        lcd.print("ACCESS DENIED");
+        lcd.setCursor(0,1);
+        lcd.print("Unknown");
+
+        sendTelegram(" Unknown Card: " + tagID);
+      }
+
+      delay(2000);
+      lcd.clear();
+      lcd.print("Scan Card...");
+
+      tagID = ""; // reset
+    }
+  }
+}

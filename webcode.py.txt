@@ -1,0 +1,277 @@
+import cv2
+import time
+import threading
+import requests
+import os
+from flask import Flask, render_template_string, Response, jsonify
+from ultralytics import YOLO
+import firebase_admin
+from firebase_admin import credentials, db
+from dotenv import load_dotenv
+
+# ---------------- LOAD ENV ----------------
+load_dotenv()
+
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+
+FIREBASE_KEY_PATH = os.getenv("FIREBASE_KEY_PATH")
+FIREBASE_DB_URL = os.getenv("FIREBASE_DB_URL")
+
+if not FIREBASE_KEY_PATH or not FIREBASE_DB_URL:
+    raise ValueError("Missing Firebase environment variables")
+
+# ---------------- CONFIG ----------------
+FRAME_WIDTH, FRAME_HEIGHT = 416, 320
+LINE_POSITION = FRAME_HEIGHT // 2
+
+# ---------------- FIREBASE INIT ----------------
+cred = credentials.Certificate(FIREBASE_KEY_PATH)
+
+firebase_admin.initialize_app(cred, {
+    'databaseURL': FIREBASE_DB_URL
+})
+
+ref_final = db.reference('/final')
+
+# ---------------- GLOBAL VARIABLES ----------------
+ai_entry = ai_exit = ai_inside = ai_present = 0
+rfid_entry = rfid_exit = rfid_inside = 0
+
+last_entry_name = last_entry_id = "-"
+last_exit_name = last_exit_id = "-"
+
+latest_frame = None
+fps = 0
+system_live = False
+unauthorized_count = 0
+
+last_cross_time = {}
+COOLDOWN = 2
+
+last_push = 0
+
+# ---------------- MODEL ----------------
+model = YOLO("yolov8n.pt")
+
+# ---------------- PUSH TO FIREBASE ----------------
+def push_to_firebase():
+    ref_final.set({
+        'ai_inside': ai_inside,
+        'ai_entry': ai_entry,
+        'ai_exit': ai_exit,
+        'rfid_inside': rfid_inside,
+        'rfid_entry': rfid_entry,
+        'rfid_exit': rfid_exit,
+        'last_entry_name': last_entry_name,
+        'last_entry_id': last_entry_id,
+        'last_exit_name': last_exit_name,
+        'last_exit_id': last_exit_id,
+        'timestamp': time.strftime("%Y-%m-%d %H:%M:%S")
+    })
+
+# ---------------- TELEGRAM ALERT ----------------
+def send_telegram(frame):
+    global unauthorized_count
+
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+
+    unauthorized_count += 1
+
+    filename = "alert.jpg"
+    cv2.imwrite(filename, frame)
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
+
+    try:
+        with open(filename, 'rb') as f:
+            files = {'photo': f}
+            data = {'chat_id': TELEGRAM_CHAT_ID, 'caption': "🚨 Unauthorized Exit"}
+            requests.post(url, files=files, data=data, timeout=5)
+    except:
+        pass
+
+# ---------------- RFID THREAD ----------------
+def rfid_thread():
+    global rfid_entry, rfid_exit, rfid_inside
+    global last_entry_name, last_entry_id, last_exit_name, last_exit_id
+
+    while True:
+        try:
+            data = db.reference("/rfid").get()
+
+            if isinstance(data, dict):
+                entries = [v for v in data.values() if v.get('status') == 'entry']
+                exits = [v for v in data.values() if v.get('status') == 'exit']
+
+                rfid_entry = len(entries)
+                rfid_exit = len(exits)
+                rfid_inside = max(0, rfid_entry - rfid_exit)
+
+                if entries:
+                    last = max(entries, key=lambda x: x['time'])
+                    last_entry_name = last.get('name', '-')
+                    last_entry_id = last.get('id', '-')
+
+                if exits:
+                    last = max(exits, key=lambda x: x['time'])
+                    last_exit_name = last.get('name', '-')
+                    last_exit_id = last.get('id', '-')
+
+                push_to_firebase()
+
+        except Exception as e:
+            print("RFID Error:", e)
+
+        time.sleep(1)
+
+# ---------------- CAMERA THREAD ----------------
+def camera_thread():
+    global ai_entry, ai_exit, ai_inside, ai_present
+    global latest_frame, fps, system_live, last_push
+
+    cap = cv2.VideoCapture(0)
+    cap.set(3, FRAME_WIDTH)
+    cap.set(4, FRAME_HEIGHT)
+
+    prev_time = time.time()
+    frame_count = 0
+
+    prev_centroids = {}
+    next_id = 0
+
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            system_live = False
+            continue
+
+        system_live = True
+        frame = cv2.resize(frame, (FRAME_WIDTH, FRAME_HEIGHT))
+        original = frame.copy()
+
+        frame_count += 1
+
+        if frame_count % 3 != 0:
+            latest_frame = frame
+            continue
+
+        results = model(frame, conf=0.5, classes=[0], imgsz=320, verbose=False)
+
+        detections = []
+        current_centroids = {}
+
+        for r in results[0].boxes:
+            x1, y1, x2, y2 = map(int, r.xyxy[0])
+            cx = (x1 + x2) // 2
+            cy = (y1 + y2) // 2
+            detections.append((cx, cy, x1, y1, x2, y2))
+
+        ai_present = len(detections)
+
+        for cx, cy, x1, y1, x2, y2 in detections:
+            matched_id = None
+
+            for pid, (px, py) in prev_centroids.items():
+                if abs(cx - px) < 80 and abs(cy - py) < 80:
+                    matched_id = pid
+                    break
+
+            if matched_id is None:
+                matched_id = next_id
+                next_id += 1
+
+            current_centroids[matched_id] = (cx, cy)
+
+            if matched_id in prev_centroids:
+                prev_y = prev_centroids[matched_id][1]
+                current_time = time.time()
+
+                # ENTRY
+                if prev_y < LINE_POSITION and cy >= LINE_POSITION:
+                    if matched_id not in last_cross_time or current_time - last_cross_time[matched_id] > COOLDOWN:
+                        ai_entry += 1
+                        ai_inside += 1
+                        last_cross_time[matched_id] = current_time
+
+                # EXIT
+                elif prev_y > LINE_POSITION and cy <= LINE_POSITION:
+                    if matched_id not in last_cross_time or current_time - last_cross_time[matched_id] > COOLDOWN:
+                        ai_exit += 1
+                        ai_inside = max(0, ai_inside - 1)
+                        last_cross_time[matched_id] = current_time
+
+                        if rfid_exit < ai_exit:
+                            threading.Thread(
+                                target=send_telegram,
+                                args=(original,),
+                                daemon=True
+                            ).start()
+
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+            cv2.putText(frame, f"P{matched_id}", (x1, y1 - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+
+        prev_centroids = current_centroids
+
+        cv2.line(frame, (0, LINE_POSITION), (FRAME_WIDTH, LINE_POSITION), (255, 0, 0), 2)
+
+        latest_frame = frame
+
+        curr_time = time.time()
+        fps = 1 / (curr_time - prev_time)
+        prev_time = curr_time
+
+        # Firebase update every 5 sec
+        if time.time() - last_push > 5:
+            push_to_firebase()
+            last_push = time.time()
+
+        time.sleep(0.01)
+
+# ---------------- FLASK APP ----------------
+app = Flask(__name__)
+
+HTML = """YOUR FULL DASHBOARD HTML HERE (unchanged)"""
+
+@app.route('/')
+def index():
+    return render_template_string(HTML)
+
+@app.route('/video_feed')
+def video_feed():
+    return Response(generate_frames(),
+                    mimetype='multipart/x-mixed-replace; boundary=frame')
+
+@app.route('/api/status')
+def status():
+    return jsonify({
+        "ai_present": ai_present,
+        "ai_inside": ai_inside,
+        "ai_entry": ai_entry,
+        "ai_exit": ai_exit,
+        "rfid_inside": rfid_inside,
+        "rfid_entry": rfid_entry,
+        "rfid_exit": rfid_exit,
+        "fps": round(fps, 1),
+        "system_live": system_live,
+        "unauthorized_count": unauthorized_count,
+        "updated_at": time.strftime("%H:%M:%S")
+    })
+
+# ---------------- STREAM ----------------
+def generate_frames():
+    while True:
+        if latest_frame is not None:
+            _, buffer = cv2.imencode('.jpg', latest_frame)
+            yield (b'--frame\r\nContent-Type: image/jpeg\r\n\r\n' +
+                   buffer.tobytes() + b'\r\n')
+        time.sleep(0.03)
+
+# ---------------- START ----------------
+if __name__ == "__main__":
+    threading.Thread(target=camera_thread, daemon=True).start()
+    threading.Thread(target=rfid_thread, daemon=True).start()
+
+    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)

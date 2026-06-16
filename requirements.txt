@@ -1,0 +1,6 @@
+flask
+opencv-python
+ultralytics
+firebase-admin
+requests
+python-dotenv
